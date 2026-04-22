@@ -1,0 +1,20 @@
+name: Lint Kubernetes Manifests
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  kube-linter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Kube-Linter (StackRox)
+        uses: stackrox/kube-linter-action@v1.0.4
+        with:
+          directory: manifests/
+          format: json
+          output-file: kube-linter-report.json

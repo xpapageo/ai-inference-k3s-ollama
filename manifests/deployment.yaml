@@ -1,0 +1,190 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: ollama
+  labels:
+    app: ollama
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # Needed for ReadWriteOnce PVC to avoid multi-attach scheduling errors
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+        tier: inference
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "11434"
+        prometheus.io/path: "/"
+    spec:
+      serviceAccountName: ollama-sa
+      securityContext:
+        fsGroup: 1000 # Gid for mounted external volumes
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-model
+          image: ollama/ollama:0.21.1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OLLAMA_HOST
+              value: "127.0.0.1" # Secure local loopback for init pre-pulling
+            - name: OLLAMA_MODELS
+              value: "/models"
+            - name: MODEL_NAME
+              value: "tinyllama"
+          command:
+            - /bin/sh
+            - "-c"
+            - |
+              set -eu
+
+              INIT_TIMEOUT_SECONDS=600
+              PULL_MAX_RETRIES=5
+              PULL_RETRY_DELAY_SECONDS=5
+              START_TIME="$(date +%s)"
+
+              log() {
+                echo "[init-model] $1"
+              }
+
+              cleanup() {
+                if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+                  log "Stopping temporary Ollama server (pid=$SERVER_PID)"
+                  kill "$SERVER_PID" || true
+                  wait "$SERVER_PID" 2>/dev/null || true
+                fi
+              }
+
+              is_timed_out() {
+                NOW="$(date +%s)"
+                ELAPSED=$((NOW - START_TIME))
+                [ "$ELAPSED" -ge "$INIT_TIMEOUT_SECONDS" ]
+              }
+
+              trap cleanup EXIT
+
+              log "Starting temporary Ollama server"
+              ollama serve &
+              SERVER_PID=$!
+
+              log "Waiting for Ollama API readiness"
+              while ! ollama list >/dev/null 2>&1; do
+                if is_timed_out; then
+                  log "ERROR: Timed out (${INIT_TIMEOUT_SECONDS}s) waiting for Ollama API"
+                  exit 1
+                fi
+                sleep 1
+              done
+
+              ATTEMPT=1
+              while [ "$ATTEMPT" -le "$PULL_MAX_RETRIES" ]; do
+                log "Model pull attempt ${ATTEMPT}/${PULL_MAX_RETRIES} for ${MODEL_NAME}"
+                if ollama pull "$MODEL_NAME"; then
+                  log "Model pull completed successfully"
+                  exit 0
+                fi
+
+                if is_timed_out; then
+                  log "ERROR: Timed out (${INIT_TIMEOUT_SECONDS}s) during model pull"
+                  exit 1
+                fi
+
+                if [ "$ATTEMPT" -lt "$PULL_MAX_RETRIES" ]; then
+                  log "Pull failed; retrying in ${PULL_RETRY_DELAY_SECONDS}s"
+                  sleep "$PULL_RETRY_DELAY_SECONDS"
+                fi
+                ATTEMPT=$((ATTEMPT + 1))
+              done
+
+              log "ERROR: Model pull failed after ${PULL_MAX_RETRIES} attempts"
+              exit 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: ollama-data
+              mountPath: /models
+            - name: tmp-vol
+              mountPath: /tmp
+            - name: home-vol
+              mountPath: /home/ubuntu/.ollama
+      containers:
+        - name: ollama
+          image: ollama/ollama:0.21.1 # Pinned immutable tag instead of 'latest'
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OLLAMA_HOST
+              value: "0.0.0.0"
+            - name: OLLAMA_MODELS
+              value: "/models"
+          ports:
+            - containerPort: 11434
+              name: http
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: ollama-data
+              mountPath: /models
+            - name: tmp-vol
+              mountPath: /tmp
+            - name: home-vol
+              mountPath: /home/ubuntu/.ollama
+          startupProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            failureThreshold: 30 # Allows up to 5 minutes (30 * 10s) for model/API warm-up
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /api/tags # Safer than root (/), strictly verifies API operability
+              port: 11434
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 3
+            timeoutSeconds: 3
+      volumes:
+        - name: ollama-data
+          persistentVolumeClaim:
+            claimName: ollama-data
+        - name: tmp-vol
+          emptyDir: {}
+        - name: home-vol
+          emptyDir: {}
